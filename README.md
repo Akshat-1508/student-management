@@ -58,6 +58,11 @@ outside a local learning environment.
 
 ## API overview
 
+The API uses JSON for student and course data. Except for `GET /hello`, send
+the configured HTTP Basic credentials with each request. Command-line clients
+such as `curl` support Basic authentication; avoid putting real passwords in
+shared command history.
+
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/hello` | Public health/example message |
@@ -102,23 +107,111 @@ Add a course with `POST /students/{studentId}/courses`, for example:
 The student ID in the path determines which student the course belongs to. If
 the student does not exist, the endpoint returns `404 Not Found`.
 
+The paginated endpoint accepts Spring's standard query parameters. For example,
+`GET /students/page?page=0&size=10&sort=name,asc` requests the first page of
+10 students ordered by name. Page numbering starts at zero.
+
+## Architecture
+
+The application separates HTTP handling, persistence operations, and database
+mapping into distinct layers:
+
+```mermaid
+flowchart LR
+    Client["API client"]
+    Security["Spring Security<br/>HTTP Basic"]
+    Controller["HelloController<br/>REST endpoints"]
+    Repositories["Spring Data repositories"]
+    Entities["JPA entities"]
+    Database[("MySQL")]
+
+    Client --> Security
+    Security --> Controller
+    Controller --> Repositories
+    Repositories --> Entities
+    Entities --> Database
+```
+
+The controller translates web requests into application operations. The
+repositories provide data access without requiring handwritten SQL for common
+CRUD and search operations. JPA/Hibernate maps Java entities to database rows.
+Security checks requests before they reach the controller.
+
+## Data model
+
+One student can be associated with multiple courses. Each course belongs to
+one student; the relationship is represented by a foreign key on the course
+side. Removing a student also removes its associated courses through the
+configured cascade and orphan-removal behavior.
+
+```mermaid
+erDiagram
+    STUDENT ||--o{ COURSE : enrolls_in
+    STUDENT {
+        int id PK
+        string name
+        string email
+    }
+    COURSE {
+        int id PK
+        string courseName
+        int credits
+        int student_id FK
+    }
+```
+
 ## Implementation and request flow
 
-1. `StudentManagementApplication` starts the Spring Boot application.
-2. `Student` and `Course` are JPA entities mapped to database tables. A student
-   can have multiple courses; deleting a student also removes its associated
-   courses.
-3. `StudentRepository` and `CourseRepository` extend `JpaRepository`, providing
-   persistence operations. Student repository method names also define exact
-   and partial-match searches.
-4. `HelloController` handles HTTP requests, invokes the repositories, and
-   returns data or appropriate HTTP responses.
-5. `@Valid` and Jakarta constraints validate student creation and updates.
-   `GlobalExceptionHandler` formats validation failures into a JSON response.
+For a student creation request, the work passes through the application like
+this:
+
+```mermaid
+sequenceDiagram
+    actor Client
+    participant Security as Spring Security
+    participant Validation as Bean Validation
+    participant Controller as HelloController
+    participant Advice as GlobalExceptionHandler
+    participant Repository as StudentRepository
+    participant Database as MySQL via JPA
+
+    Client->>Security: POST /students + JSON + credentials
+    Security->>Controller: Authenticated request
+    Controller->>Validation: Bind and validate name and email
+    alt Request is valid
+        Validation->>Controller: Validated request
+        Controller->>Repository: Save student
+        Repository->>Database: Insert student row
+        Database-->>Repository: Persisted student
+        Repository-->>Controller: Saved student
+        Controller-->>Client: 200 OK + JSON
+    else Request is invalid
+        Validation-->>Advice: Field validation errors
+        Advice-->>Client: 400 Bad Request + errors
+    end
+```
+
+The main implementation steps are:
+
+1. `StudentManagementApplication` is the Spring Boot entry point. Starting it
+   creates the application context and configures the components declared in
+   the project.
+2. `Student` and `Course` are JPA entities. Their fields represent persisted
+   data, and their relationship describes how courses belong to students.
+3. `StudentRepository` and `CourseRepository` extend `JpaRepository`, which
+   supplies common persistence operations. Method names in
+   `StudentRepository` define exact and partial-match searches.
+4. `HelloController` maps HTTP methods and paths to Java methods. It calls
+   repositories and returns response data or status codes such as `404 Not
+   Found` when a requested record does not exist.
+5. Student create and update requests use `@Valid`. Jakarta constraints check
+   required fields and email format; `GlobalExceptionHandler` turns validation
+   failures into a JSON object of field names and messages.
 6. `SecurityConfig` permits unauthenticated access only to `GET /hello` and
    requires HTTP Basic authentication for other requests.
 7. Spring Data pagination and sorting are demonstrated through dedicated
-   student endpoints.
+   student endpoints. The `/students/page` endpoint uses the standard
+   `page`, `size`, and `sort` query parameters.
 
 ## Run the tests
 
